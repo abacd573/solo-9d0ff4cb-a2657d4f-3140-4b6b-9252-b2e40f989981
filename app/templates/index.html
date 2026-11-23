@@ -19,6 +19,9 @@
     input[type=text], input[type=number] {
       width: 100%; padding: 7px 10px; border: 1px solid var(--border);
       border-radius: 6px; font-size: 14px; }
+    textarea { width: 100%; padding: 7px 10px; border: 1px solid var(--border);
+               border-radius: 6px; font-size: 13px; font-family: ui-monospace, monospace;
+               resize: vertical; }
     .hint { font-size: 12px; color: #57606a; margin-top: 3px; }
     button { margin-top: 12px; padding: 8px 16px; border: 0; border-radius: 6px;
              background: #0969da; color: #fff; font-size: 14px; cursor: pointer; }
@@ -42,7 +45,7 @@
 </head>
 <body>
   <h1>Kubernetes 本地卷调度演练</h1>
-  <div class="sub">Flask + SQLite ｜ 本地 PV 带节点与容量，PVC 带申请容量 ｜ 调度事务 BEGIN IMMEDIATE + UNIQUE 约束防并发重复绑定 ｜ 容量单位 GiB</div>
+  <div class="sub">Flask + SQLite ｜ 本地 PV 带节点与容量，PVC 带申请容量 ｜ 调度事务 BEGIN IMMEDIATE + UNIQUE 约束防并发重复绑定 ｜ 登记挂载的卷需通过目录 + UUID 核对 ｜ 容量单位 GiB</div>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, message in messages %}
@@ -61,6 +64,11 @@
         <input type="text" name="node" placeholder="如 node-a" required>
         <label>容量（GiB）</label>
         <input type="number" name="capacity_gib" min="1" step="1" placeholder="如 10" required>
+        <label>预期挂载目录（可选，登记才核对）</label>
+        <input type="text" name="mount_dir" placeholder="如 /mnt/data">
+        <label>预期文件系统 UUID（可选，与目录同时填）</label>
+        <input type="text" name="fs_uuid" placeholder="如 0f5c2a1e-9b7d-4c3a-8f21-6d4e5b8c9a01">
+        <div class="hint">两栏都留空 = 未登记，按原规则调度；登记后需节点清单中该目录挂着该 UUID，且 UUID 在所有节点最新清单中唯一。</div>
         <button type="submit">添加 PV</button>
       </form>
     </div>
@@ -105,11 +113,91 @@
     <!-- 清空 -->
     <div class="card">
       <h2>④ 重置演练数据</h2>
-      <p class="hint">清空全部 PV、PVC、绑定关系与调度记录，恢复初始空库（不可恢复）。</p>
+      <p class="hint">清空全部 PV、PVC、绑定关系、调度记录与挂载清单，恢复初始空库（不可恢复）。</p>
       <form method="post" action="{{ url_for('reset') }}" class="inline"
             onsubmit="return confirm('确认清空全部演练数据？');">
         <button type="submit" class="danger">清空重置</button>
       </form>
+    </div>
+
+    <!-- 登记 PV 预期挂载 -->
+    <div class="card">
+      <h2>⑤ 登记 PV 预期挂载目录与 UUID</h2>
+      <form method="post" action="{{ url_for('update_pv_mount') }}">
+        <label>PV 名称</label>
+        <input type="text" name="name" placeholder="如 pv-node-a-1" required>
+        <label>预期挂载目录</label>
+        <input type="text" name="mount_dir" placeholder="如 /mnt/data">
+        <label>预期文件系统 UUID</label>
+        <input type="text" name="fs_uuid" placeholder="8-4-4-4-12 十六进制 UUID">
+        <div class="hint">两栏都留空 = 取消登记。克隆盘沿用原 UUID 时，会因 UUID 在多节点重复而核对不通过。</div>
+        <button type="submit">保存登记</button>
+      </form>
+    </div>
+
+    <!-- 上报挂载清单 -->
+    <div class="card">
+      <h2>⑥ 值班员上报节点全量挂载清单</h2>
+      <form method="post" action="{{ url_for('create_mount_report') }}">
+        <label>节点</label>
+        <input type="text" name="node" placeholder="如 node-a" required>
+        <label>清单序号（整数，每节点只接受更高序号）</label>
+        <input type="number" name="seq" min="0" step="1" placeholder="如 7" required>
+        <label>挂载清单（每行一条：目录 UUID；留空 = 该节点已无挂载）</label>
+        <textarea name="entries" rows="4" placeholder="/mnt/data 0f5c2a1e-9b7d-4c3a-8f21-6d4e5b8c9a01&#10;/mnt/log  1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"></textarea>
+        <div class="hint">全量清单，不要只报增量。空清单表示该节点已无挂载；旧序号上报会被拒绝。</div>
+        <button type="submit">提交清单</button>
+      </form>
+    </div>
+
+    <!-- 重复 UUID -->
+    <div class="card full">
+      <h2>跨节点重复 UUID（疑似克隆盘）</h2>
+      {% if mount_state.duplicates %}
+      <table>
+        <thead><tr><th>UUID</th><th>出现次数</th><th>节点</th><th>目录</th></tr></thead>
+        <tbody>
+          {% for uuid, places in mount_state.duplicates.items() %}
+            {% for p in places %}
+            <tr>
+              {% if loop.first %}
+              <td rowspan="{{ places|length }}"><code>{{ uuid }}</code></td>
+              <td rowspan="{{ places|length }}">{{ places|length }}</td>
+              {% endif %}
+              <td><span class="tag node">{{ p.node }}</span></td>
+              <td>{{ p.mount_dir }}</td>
+            </tr>
+            {% endfor %}
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="empty">当前各节点最新清单中没有重复 UUID。</div>{% endif %}
+    </div>
+
+    <!-- 最新挂载清单 -->
+    <div class="card full">
+      <h2>各节点最新挂载清单（{{ mount_state.reports|length }} 个节点）</h2>
+      {% if mount_state.reports %}
+      <table>
+        <thead><tr><th>节点</th><th>序号</th><th>挂载数</th><th>目录 → UUID</th><th>摘要</th><th>上报时间</th></tr></thead>
+        <tbody>
+          {% for node, r in mount_state.reports.items() %}
+          <tr>
+            <td><span class="tag node">{{ node }}</span></td>
+            <td>{{ r.seq }}</td>
+            <td>{{ r.entries|length }}</td>
+            <td>
+              {% if r.entries %}
+                {% for e in r.entries %}<div><code>{{ e.mount_dir }}</code> → {{ e.fs_uuid }}</div>{% endfor %}
+              {% else %}<span class="muted">空清单（该节点已无挂载）</span>{% endif %}
+            </td>
+            <td><code>{{ r.digest[:12] }}</code></td>
+            <td>{{ r.submitted_at }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="empty">暂无挂载清单上报；已登记挂载的 PV 在对应节点上报前不可调度。</div>{% endif %}
     </div>
 
     <!-- PV 列表 -->
@@ -117,15 +205,27 @@
       <h2>本地 PV 清单（共 {{ pvs|length }} 个）</h2>
       {% if pvs %}
       <table>
-        <thead><tr><th>PV</th><th>节点</th><th>容量 (GiB)</th><th>状态</th><th>绑定的 PVC</th></tr></thead>
+        <thead><tr><th>PV</th><th>节点</th><th>容量 (GiB)</th><th>登记挂载</th><th>挂载核对</th><th>状态</th><th>绑定的 PVC</th></tr></thead>
         <tbody>
           {% set bound_pv = {} %}
           {% for b in bindings %}{% set _ = bound_pv.update({b.pv_id: b}) %}{% endfor %}
           {% for pv in pvs %}
+          {% set check = mount_status[pv.id] %}
           <tr>
             <td>{{ pv.name }}</td>
             <td><span class="tag node">{{ pv.node }}</span></td>
             <td>{{ pv.capacity_gib }}</td>
+            <td>
+              {% if pv.mount_dir %}
+                <code>{{ pv.mount_dir }}</code><br><span class="muted">{{ pv.fs_uuid }}</span>
+              {% else %}<span class="muted">未登记</span>{% endif %}
+            </td>
+            <td>
+              {% if not pv.mount_dir %}<span class="muted">按原规则</span>
+              {% elif check[0] %}<span class="tag ok">通过</span>
+              {% else %}<span class="tag fail">不通过</span>
+                <div class="muted" style="margin-top:3px">{{ check[1] }}</div>{% endif %}
+            </td>
             <td>
               {% if pv.id in bound_pv %}<span class="tag fail">已占用</span>
               {% else %}<span class="tag ok">空闲</span>{% endif %}
@@ -193,7 +293,7 @@
       <h2>调度提交记录（最近 20 条）</h2>
       {% if runs %}
       <table>
-        <thead><tr><th>#</th><th>Pod</th><th>候选节点</th><th>所需 PVC</th><th>结果</th><th>选定节点</th><th>说明</th><th>时间</th></tr></thead>
+        <thead><tr><th>#</th><th>Pod</th><th>候选节点</th><th>所需 PVC</th><th>结果</th><th>选定节点</th><th>说明</th><th>挂载快照</th><th>时间</th></tr></thead>
         <tbody>
           {% for r in runs %}
           <tr>
@@ -207,6 +307,8 @@
             </td>
             <td>{{ r.selected_node or '—' }}</td>
             <td>{{ r.message }}</td>
+            <td>{% if r.mount_state %}<code title="判定所依据的已提交挂载状态（节点#序号#摘要）">{{ r.mount_state }}</code>
+                {% else %}<span class="muted">无清单</span>{% endif %}</td>
             <td>{{ r.created_at }}</td>
           </tr>
           {% endfor %}

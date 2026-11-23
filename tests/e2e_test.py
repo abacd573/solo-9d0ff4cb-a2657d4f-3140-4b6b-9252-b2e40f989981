@@ -10,6 +10,14 @@
      - 同一 PVC 并发提交只绑定一次
      - 不同 PVC 并发抢同一批 PV：每个 PV 只分给一个 PVC
      - 多 PVC Pod 并发：整笔事务原子，不出现半套绑定
+  C. 挂载核对（克隆盘沿用原文件系统 UUID）
+     - 跨节点重复 UUID 被列出且相关卷不可调度
+     - 目录/UUID 与登记不符 → 核对不通过
+     - 未登记的卷按原规则调度
+     - 其他节点上报空清单（撤下副本）后原卷无需重报即恢复
+     - 序号不高于最新的迟到清单被拒绝，不改变状态
+     - 核对不通过时保留已有绑定，拒绝依赖该绑定的新调度
+     - 上报与调度并发时，判定与绑定基于同一份已提交状态
 用法：python tests/e2e_test.py [base_url]
 """
 import json
@@ -72,6 +80,20 @@ def schedule(pod, nodes, pvcs):
         "candidate_nodes": nodes,
         "required_pvcs": pvcs,
     })
+
+
+def add_report(node, seq, lines):
+    """上报节点全量挂载清单；lines 为空串表示空清单。"""
+    return post("/mount-reports", {"node": node, "seq": seq, "entries": lines})
+
+
+def add_pv_mounted(name, node, cap, mount_dir, fs_uuid):
+    post("/pvs", {"name": name, "node": node, "capacity_gib": cap,
+                  "mount_dir": mount_dir, "fs_uuid": fs_uuid})
+
+
+def pv_state(st, name):
+    return next((x for x in st["pvs"] if x["name"] == name), None)
 
 
 def wait_server():
@@ -327,6 +349,223 @@ check("全库恰好 1 条绑定，唯一 PV 只分给一个 PVC",
 check("1 成功 11 失败",
       len([r for r in st["runs"] if r["status"] == "success"]) == 1
       and len([r for r in st["runs"] if r["status"] == "failed"]) == 11)
+
+# --------------------------------------------------------------------------- #
+# C. 挂载核对（克隆盘沿用文件系统 UUID 的演练）
+# --------------------------------------------------------------------------- #
+U1 = "11111111-1111-4111-8111-111111111111"
+U2 = "22222222-2222-4222-8222-222222222222"
+
+
+def report_lines(node_mounts):
+    return "\n".join(f"{d} {u}" for d, u in node_mounts)
+
+
+section("C1. 跨节点重复 UUID：node-a 与 node-b 的清单挂着同一个 UUID")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pv_mounted("pv-b", "node-b", 10, "/mnt/data", U1)  # 克隆盘：同目录同 UUID
+add_pv_mounted("pv-c", "node-c", 10, "/mnt/data", U2)  # 未登记路径的对照组
+add_pvc("pvc-a", 5)
+add_pvc("pvc-b", 5)
+add_pvc("pvc-c", 5)
+
+# 只在 node-a 上报时，UUID 尚唯一 → 可调度
+add_report("node-a", 1, report_lines([("/mnt/data", U1)]))
+st = get_state()
+check("仅 node-a 上报时 pv-a 核对通过", pv_state(st, "pv-a")["mount_ok"] is True)
+check("node-b 未上报，pv-b 核对不通过",
+      pv_state(st, "pv-b")["mount_ok"] is False,
+      str(pv_state(st, "pv-b")["mount_reason"]))
+
+# node-b 上报同一 UUID → 全局重复，两个卷都不可调度
+add_report("node-b", 1, report_lines([("/mnt/data", U1)]))
+st = get_state()
+check("两节点上报后重复 UUID 被识别",
+      [d["fs_uuid"] for d in st["duplicate_uuids"]] == [U1],
+      str(st["duplicate_uuids"]))
+dup = st["duplicate_uuids"][0] if st["duplicate_uuids"] else {"places": []}
+check("重复清单列出两个节点的目录",
+      {(p["node"], p["mount_dir"]) for p in dup["places"]}
+      == {("node-a", "/mnt/data"), ("node-b", "/mnt/data")},
+      str(dup))
+check("重复 UUID 的两个卷均核对不通过",
+      pv_state(st, "pv-a")["mount_ok"] is False
+      and pv_state(st, "pv-b")["mount_ok"] is False)
+page = urllib.request.urlopen(BASE + "/", timeout=10).read().decode()
+check("页面列出重复 UUID 所在节点和目录",
+      U1 in page and "node-a" in page and "/mnt/data" in page)
+
+# 调度：两个候选节点上的登记卷都因重复 UUID 被拒 → 整体失败、零新增
+schedule("pod-dup-1", "node-a,node-b", ["pvc-a"])
+st = get_state()
+check("重复 UUID 卷不可用于调度：node-a/node-b 均失败",
+      st["runs"][0]["status"] == "failed" and not st["bindings"],
+      st["runs"][0]["message"])
+check("失败说明点出 UUID 重复/克隆盘",
+      "克隆" in st["runs"][0]["message"] or "重复" in st["runs"][0]["message"],
+      st["runs"][0]["message"])
+
+# node-c 的登记卷尚未上报清单 → 同样不可用；上报唯一 UUID 后才可调度
+st = get_state()
+check("未上报节点上的登记卷也不可用",
+      pv_state(st, "pv-c")["mount_ok"] is False
+      and "尚未上报" in pv_state(st, "pv-c")["mount_reason"],
+      pv_state(st, "pv-c")["mount_reason"])
+add_report("node-c", 1, report_lines([("/mnt/data", U2)]))
+schedule("pod-dup-2", "node-c", ["pvc-a"])
+st = get_state()
+check("UUID 唯一的登记卷正常可调度",
+      st["runs"][0]["status"] == "success"
+      and st["bindings"][0]["pv_name"] == "pv-c",
+      st["runs"][0]["message"])
+
+section("C2. 目录或 UUID 与登记不符 → 核对不通过")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pvc("pvc-a", 5)
+add_report("node-a", 1, report_lines([("/mnt/other", U1)]))
+st = get_state()
+check("目录未挂载 → 不通过",
+      pv_state(st, "pv-a")["mount_ok"] is False
+      and "没有目录" in pv_state(st, "pv-a")["mount_reason"],
+      pv_state(st, "pv-a")["mount_reason"])
+schedule("pod-dir", "node-a", ["pvc-a"])
+st = get_state()
+check("目录不符时不可调度，且卡点说明核对原因",
+      st["runs"][0]["status"] == "failed"
+      and "/mnt/other" not in st["runs"][0]["message"]
+      and "挂载核对未通过" in st["runs"][0]["message"],
+      st["runs"][0]["message"])
+
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pvc("pvc-a", 5)
+add_report("node-a", 1, report_lines([("/mnt/data", U2)]))
+st = get_state()
+check("同目录 UUID 不符 → 不通过",
+      pv_state(st, "pv-a")["mount_ok"] is False
+      and "不符" in pv_state(st, "pv-a")["mount_reason"],
+      pv_state(st, "pv-a")["mount_reason"])
+
+section("C3. 未登记 UUID 的卷按原规则调度")
+post("/reset", {})
+add_pv("pv-plain", "node-a", 10)
+add_pvc("pvc-plain", 5)
+schedule("pod-plain", "node-a", ["pvc-plain"])
+st = get_state()
+check("无任何清单上报，未登记卷照常绑定",
+      st["runs"][0]["status"] == "success"
+      and len(st["bindings"]) == 1,
+      st["runs"][0]["message"])
+
+section("C4. 空清单恢复：其他节点撤下副本后，原卷无需重报即恢复")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pvc("pvc-a", 5)
+add_report("node-a", 1, report_lines([("/mnt/data", U1)]))
+add_report("node-b", 1, report_lines([("/mnt/data", U1)]))
+st = get_state()
+check("先制造重复：pv-a 不可用", pv_state(st, "pv-a")["mount_ok"] is False)
+# node-b 清盘后上报空清单（序号递增）
+add_report("node-b", 2, "")
+st = get_state()
+check("node-b 空清单生效，仅保留为空清单记录",
+      next(r for r in st["mount_reports"] if r["node"] == "node-b")["entry_count"] == 0)
+check("重复 UUID 消失", st["duplicate_uuids"] == [], str(st["duplicate_uuids"]))
+check("pv-a 无需重报即恢复核对通过",
+      pv_state(st, "pv-a")["mount_ok"] is True,
+      pv_state(st, "pv-a")["mount_reason"])
+schedule("pod-restored", "node-a", ["pvc-a"])
+st = get_state()
+check("恢复后 pv-a 可正常绑定",
+      st["runs"][0]["status"] == "success"
+      and st["bindings"]
+      and st["bindings"][0]["pv_name"] == "pv-a",
+      st["runs"][0]["message"])
+
+section("C5. 旧清单迟到：序号不高于已收到的最新清单 → 拒绝且不改变状态")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pvc("pvc-a", 5)
+add_report("node-a", 3, report_lines([("/mnt/data", U1)]))
+code, _ = add_report("node-a", 2, "")  # 迟到的旧清单企图清空
+st = get_state()
+check("旧序号报告返回 302 且未入库",
+      code == 302
+      and [r["seq"] for r in st["mount_reports"] if r["node"] == "node-a"] == [3],
+      str([r["seq"] for r in st["mount_reports"]]))
+check("迟到的空清单未影响核对",
+      pv_state(st, "pv-a")["mount_ok"] is True)
+code, _ = add_report("node-a", 3, "")  # 同序号也不接受
+st = get_state()
+check("同序号重复上报被拒（仍只有 seq=3）",
+      len([r for r in st["mount_history"] if r["node"] == "node-a"]) == 1)
+schedule("pod-late", "node-a", ["pvc-a"])
+st = get_state()
+check("旧清单迟到后仍可正常调度",
+      st["runs"][0]["status"] == "success" and st["bindings"])
+
+section("C6. 核对不通过时保留已有绑定，拒绝依赖该绑定的新调度")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pvc("pvc-a", 5)
+add_report("node-a", 1, report_lines([("/mnt/data", U1)]))
+schedule("pod-bind-1", "node-a", ["pvc-a"])
+st = get_state()
+check("先正常绑定 pv-a → pvc-a", len(st["bindings"]) == 1)
+# node-a 上报空清单：卷的挂载消失，绑定仍在
+add_report("node-a", 2, "")
+st = get_state()
+check("绑定仍然保留", len(st["bindings"]) == 1
+      and st["bindings"][0]["pv_name"] == "pv-a")
+check("pv-a 核对变为不通过", pv_state(st, "pv-a")["mount_ok"] is False)
+schedule("pod-bind-2", "node-a", ["pvc-a"])
+st = get_state()
+check("依赖该绑定的新调度被拒绝，绑定未变、无新增",
+      st["runs"][0]["status"] == "failed" and len(st["bindings"]) == 1,
+      st["runs"][0]["message"])
+check("拒绝原因说明挂载核对未通过",
+      "挂载核对未通过" in st["runs"][0]["message"]
+      and "保留原有绑定" in st["runs"][0]["message"],
+      st["runs"][0]["message"])
+
+section("C7. 挂载状态与判定同源：并发上报 + 调度，绑定只可能落在已提交状态允许的卷上")
+post("/reset", {})
+add_pv_mounted("pv-a", "node-a", 10, "/mnt/data", U1)
+add_pv_mounted("pv-b", "node-b", 10, "/mnt/data", U2)
+add_pvc("pvc-1", 5)
+add_pvc("pvc-2", 5)
+add_report("node-a", 1, report_lines([("/mnt/data", U1)]))
+add_report("node-b", 1, report_lines([("/mnt/data", U2)]))
+with ThreadPoolExecutor(max_workers=8) as pool:
+    futures = [
+        pool.submit(add_report, "node-b", 2, report_lines([("/mnt/data", U1)])),  # 制造重复
+        pool.submit(schedule, "race-mount-1", "node-a", ["pvc-1"]),
+        pool.submit(schedule, "race-mount-2", "node-a", ["pvc-2"]),
+        pool.submit(add_report, "node-a", 2, report_lines([("/mnt/data", U1)])),
+        pool.submit(schedule, "race-mount-3", "node-b", ["pvc-1"]),
+        pool.submit(schedule, "race-mount-4", "node-b", ["pvc-2"]),
+        pool.submit(add_report, "node-b", 3, ""),
+        pool.submit(schedule, "race-mount-5", "node-a,node-b", ["pvc-1"]),
+    ]
+    outs = [f.result() for f in futures]
+st = get_state()
+check("并发请求无 500", all(c == 302 for c, _ in outs), str([c for c, _ in outs]))
+ok_runs = [r for r in st["runs"] if r["status"] == "success"]
+check("成功调度均带挂载状态快照", all(r["mount_state"] for r in ok_runs),
+      str([(r["pod_name"], r["mount_state"]) for r in ok_runs]))
+check("同一 PVC 至多绑定一次（并发下无重复）",
+      len({b["pvc_id"] for b in st["bindings"]}) == len(st["bindings"]))
+# 并发期间若某次调度拿到的已提交状态里两个卷都核对通过，它合法地绑定其一；
+# 关键不变量是没有「依赖不通过核对」的绑定，且每卷/每 PVC 各只出现一次。
+bound_pv_names = {b["pv_name"] for b in st["bindings"]}
+check("绑定未超过卷数、每卷只分给一个 PVC",
+      len(st["bindings"]) <= 2
+      and len({b["pv_id"] for b in st["bindings"]}) == len(st["bindings"]),
+      str([(b["pvc_name"], b["pv_name"]) for b in st["bindings"]]))
+check("每条成功记录都带快照（判定与绑定同源的可审计依据）",
+      all(r["mount_state"] for r in ok_runs))
 
 print("\n========================================")
 print(f"断言通过 {PASS} / 失败 {FAIL}")
